@@ -3,6 +3,15 @@
 
 #define NGX_HTTP_AUTH_DIGEST_USERNOTFOUND 1000
 
+// the digest algorithms of RFC 7616 this module speaks; the value indexes
+// ngx_http_auth_digest_alg_names
+#define NGX_HTTP_AUTH_DIGEST_ALG_MD5 0
+#define NGX_HTTP_AUTH_DIGEST_ALG_SHA256 1
+#define NGX_HTTP_AUTH_DIGEST_ALG_COUNT 2
+
+// hex length of the longest hash, SHA-256
+#define NGX_HTTP_AUTH_DIGEST_HEX_MAX 64
+
 // the module conf
 typedef struct {
   ngx_http_complex_value_t realm;
@@ -14,6 +23,9 @@ typedef struct {
   ngx_int_t maxtries;
   ngx_http_complex_value_t user_file;
   ngx_str_t cache_dir;
+  // offered algorithms in order of preference; nalgorithms 0 means unset
+  ngx_uint_t algorithms[NGX_HTTP_AUTH_DIGEST_ALG_COUNT];
+  ngx_uint_t nalgorithms;
 } ngx_http_auth_digest_loc_conf_t;
 
 // contents of the request's authorization header
@@ -28,6 +40,8 @@ typedef struct {
   ngx_str_t cnonce;
   ngx_str_t response;
   ngx_str_t opaque;
+  ngx_str_t algorithm;
+  ngx_uint_t alg; // the algorithm resolved from the field above
   ngx_int_t stale;
 } ngx_http_auth_digest_cred_t;
 
@@ -60,6 +74,12 @@ static ngx_int_t ngx_http_auth_digest_handler(ngx_http_request_t *r);
 // realm handling
 static char *ngx_http_auth_digest_set_realm(ngx_conf_t *cf, ngx_command_t *cmd,
                                             void *conf);
+
+// algorithm handling
+static char *ngx_http_auth_digest_set_algorithm(ngx_conf_t *cf,
+                                                ngx_command_t *cmd, void *conf);
+static ngx_int_t ngx_http_auth_digest_resolve_alg(
+    ngx_http_auth_digest_loc_conf_t *alcf, ngx_http_auth_digest_cred_t *fields);
 
 // passwd file handling
 static void ngx_http_auth_digest_close(ngx_file_t *file);
@@ -184,6 +204,10 @@ static ngx_command_t ngx_http_auth_digest_commands[] = {
          NGX_HTTP_LMT_CONF | NGX_CONF_TAKE1,
      ngx_http_auth_digest_set_user_file, NGX_HTTP_LOC_CONF_OFFSET,
      offsetof(ngx_http_auth_digest_loc_conf_t, user_file), NULL},
+    {ngx_string("auth_digest_algorithm"),
+     NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF |
+         NGX_HTTP_LMT_CONF | NGX_CONF_1MORE,
+     ngx_http_auth_digest_set_algorithm, NGX_HTTP_LOC_CONF_OFFSET, 0, NULL},
     {ngx_string("auth_digest_timeout"), NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF |
                                             NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1,
      ngx_conf_set_sec_slot, NGX_HTTP_LOC_CONF_OFFSET,

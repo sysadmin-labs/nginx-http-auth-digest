@@ -36,6 +36,17 @@ md5hex() {
 	fi
 }
 
+# The same for SHA-256: sha256sum(1) on Linux, sha256(1) on FreeBSD.
+sha256hex() {
+	if command -v sha256sum > /dev/null 2>&1; then
+		sha256sum | cut -d" " -f1
+	elif command -v sha256 > /dev/null 2>&1; then
+		sha256 -q
+	else
+		openssl dgst -sha256 -r | cut -d" " -f1
+	fi
+}
+
 VG=${AUTH_DIGEST_VALGRIND:-}
 vglog="$WORK/logs/valgrind.log"
 maxtime=10
@@ -57,9 +68,12 @@ note() { echo "  $1" >&2; fail=1; }
 realm="restricted area"
 user="alice"
 pass="secret"
-# htdigest file format: user:realm:md5(user:realm:password)
+# htdigest file format: user:realm:H(user:realm:password); 32 hex characters
+# are an MD5 HA1, 64 a SHA-256 one, and alice has a line for each
 ha1=$(printf '%s:%s:%s' "$user" "$realm" "$pass" | md5hex)
-printf '%s:%s:%s\n' "$user" "$realm" "$ha1" > "$WORK/conf/htdigest"
+ha1sha=$(printf '%s:%s:%s' "$user" "$realm" "$pass" | sha256hex)
+printf '%s:%s:%s\n%s:%s:%s\n' "$user" "$realm" "$ha1" \
+	"$user" "$realm" "$ha1sha" > "$WORK/conf/htdigest"
 
 printf 'top secret\n' > "$WORK/root/secret.txt"
 printf 'open\n' > "$WORK/root/open.txt"
@@ -105,6 +119,20 @@ http {
             auth_digest "$realm";
             auth_digest_maxtries 2;
             auth_digest_evasion_time 30s;
+        }
+
+        location /sha/ {
+            alias $WORK/root/;
+            auth_digest_user_file $WORK/conf/htdigest;
+            auth_digest "$realm";
+            auth_digest_algorithm SHA-256;
+        }
+
+        location /both/ {
+            alias $WORK/root/;
+            auth_digest_user_file $WORK/conf/htdigest;
+            auth_digest "$realm";
+            auth_digest_algorithm SHA-256 MD5;
         }
     }
 }
@@ -175,6 +203,25 @@ body=$(curl -s --max-time "$maxtime" --digest -u "$user:$pass" "$base/secret.txt
 echo "== the wrong password does not"
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$maxtime" --digest -u "$user:wrong" "$base/secret.txt")
 echo "  GET /secret.txt (bad creds) $code"; [ "$code" = 401 ] || note "wrong password not 401 ($code)"
+
+echo "== SHA-256 (RFC 7616): two challenges, curl takes the first"
+hdr=$(curl -s -D - -o /dev/null --max-time "$maxtime" "$base/both/secret.txt" | tr -d '\r')
+algs=$(printf '%s\n' "$hdr" | awk 'tolower($1)=="www-authenticate:"' |
+	sed -n 's/.*algorithm="\([^"]*\)".*/\1/p' | tr '\n' ' ')
+echo "  offered: $algs"
+[ "$algs" = "SHA-256 MD5 " ] || note "both: expected SHA-256 then MD5, got \"$algs\""
+v=$(curl -s -v -o /dev/null --max-time "$maxtime" --digest -u "$user:$pass" "$base/both/secret.txt" 2>&1 | tr -d '\r')
+code=$(printf '%s\n' "$v" | awk '/^< HTTP\//{c=$3} END{print c}')
+printf '%s\n' "$v" | grep -qiE '^> Authorization: Digest .*algorithm="?SHA-256' ||
+	note "both: curl did not answer with SHA-256"
+printf '%s\n' "$v" | grep -qi '^< Authentication-Info: .*rspauth="[0-9a-f]\{64\}"' ||
+	note "both: no 64 hex rspauth in Authentication-Info"
+echo "  GET /both/ (SHA-256) $code"; [ "$code" = 200 ] || note "both: SHA-256 login not 200 ($code)"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$maxtime" --digest -u "$user:$pass" "$base/sha/secret.txt")
+echo "  GET /sha/ (SHA-256, good creds) $code"; [ "$code" = 200 ] || note "sha: SHA-256 login not 200 ($code)"
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$maxtime" --digest -u "$user:wrong" "$base/sha/secret.txt")
+echo "  GET /sha/ (SHA-256, bad creds) $code"; [ "$code" = 401 ] || note "sha: wrong password not 401 ($code)"
 
 echo "== repeated failures trip the evasion lockout"
 # auth_digest_maxtries 2 on /evasion/: after two failed attempts the source

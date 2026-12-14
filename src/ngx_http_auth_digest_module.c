@@ -9,8 +9,70 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <ngx_md5.h>
+#include <nginx.h>
 
 #include "ngx_http_auth_digest_module.h"
+#include "ngx_http_auth_digest_sha256.h"
+
+// the names as they appear in "algorithm=" of RFC 7616, indexed by
+// NGX_HTTP_AUTH_DIGEST_ALG_*
+static ngx_str_t ngx_http_auth_digest_alg_names[] = {ngx_string("MD5"),
+                                                     ngx_string("SHA-256")};
+
+static ngx_int_t ngx_http_auth_digest_alg_parse(ngx_str_t *name,
+                                                ngx_uint_t *alg) {
+  ngx_uint_t i;
+
+  for (i = 0; i < NGX_HTTP_AUTH_DIGEST_ALG_COUNT; i++) {
+    if (name->len == ngx_http_auth_digest_alg_names[i].len &&
+        ngx_strncasecmp(name->data, ngx_http_auth_digest_alg_names[i].data,
+                        name->len) == 0) {
+      *alg = i;
+      return NGX_OK;
+    }
+  }
+
+  return NGX_DECLINED;
+}
+
+// hex characters of a hash: 32 for MD5, 64 for SHA-256
+static size_t ngx_http_auth_digest_hexlen(ngx_uint_t alg) {
+  return (alg == NGX_HTTP_AUTH_DIGEST_ALG_SHA256) ? 64 : 32;
+}
+
+// writes ngx_http_auth_digest_hexlen(alg) lowercase hex characters, no NUL
+static void ngx_http_auth_digest_hash_hex(ngx_uint_t alg, u_char *data,
+                                          size_t len, u_char *hex) {
+  u_char bin[NGX_HTTP_AUTH_DIGEST_SHA256_LEN];
+  ngx_md5_t md5;
+  ngx_http_auth_digest_sha256_t sha256;
+
+  if (alg == NGX_HTTP_AUTH_DIGEST_ALG_SHA256) {
+    ngx_http_auth_digest_sha256_init(&sha256);
+    ngx_http_auth_digest_sha256_update(&sha256, data, len);
+    ngx_http_auth_digest_sha256_final(bin, &sha256);
+    ngx_hex_dump(hex, bin, NGX_HTTP_AUTH_DIGEST_SHA256_LEN);
+    return;
+  }
+
+  ngx_md5_init(&md5);
+  ngx_md5_update(&md5, data, len);
+  ngx_md5_final(bin, &md5);
+  ngx_hex_dump(hex, bin, 16);
+}
+
+// compares without an early exit, so the time taken says nothing about how
+// many leading characters of a guessed response were right
+static ngx_uint_t ngx_http_auth_digest_equal(u_char *a, u_char *b, size_t n) {
+  u_char diff = 0;
+  size_t i;
+
+  for (i = 0; i < n; i++) {
+    diff |= a[i] ^ b[i];
+  }
+
+  return diff == 0;
+}
 
 static void *ngx_http_auth_digest_create_loc_conf(ngx_conf_t *cf) {
   ngx_http_auth_digest_loc_conf_t *conf;
@@ -47,6 +109,18 @@ static char *ngx_http_auth_digest_merge_loc_conf(ngx_conf_t *cf, void *parent,
 
   if (conf->realm.value.len == 0) {
     conf->realm = prev->realm;
+  }
+
+  // without auth_digest_algorithm the module offers MD5 alone, as it always
+  // did, so an existing configuration and htdigest file keep working
+  if (conf->nalgorithms == 0) {
+    if (prev->nalgorithms) {
+      ngx_memcpy(conf->algorithms, prev->algorithms, sizeof(conf->algorithms));
+      conf->nalgorithms = prev->nalgorithms;
+    } else {
+      conf->algorithms[0] = NGX_HTTP_AUTH_DIGEST_ALG_MD5;
+      conf->nalgorithms = 1;
+    }
   }
 
   return NGX_CONF_OK;
@@ -172,6 +246,11 @@ static ngx_int_t ngx_http_auth_digest_handler(ngx_http_request_t *r) {
     return ngx_http_auth_digest_send_challenge(r, &realm, 0);
   } else if (rc == NGX_ERROR) {
     return NGX_HTTP_INTERNAL_SERVER_ERROR;
+  }
+
+  // an answer for an algorithm this location does not offer is no answer
+  if (ngx_http_auth_digest_resolve_alg(alcf, auth_fields) != NGX_OK) {
+    return ngx_http_auth_digest_send_challenge(r, &realm, 0);
   }
 
   // check for the existence of a passwd file and attempt to open it
@@ -541,6 +620,10 @@ ngx_http_auth_digest_check_credentials(ngx_http_request_t *r,
       } else if (ngx_strncasecmp(name.data, (u_char *)"opaque", name.len) ==
                  0) {
         ctx->opaque = value;
+      } else if (name.len == sizeof("algorithm") - 1 &&
+                 ngx_strncasecmp(name.data, (u_char *)"algorithm", name.len) ==
+                     0) {
+        ctx->algorithm = value;
       }
 
       state = sw_lws_start;
@@ -610,8 +693,11 @@ ngx_http_auth_digest_verify_user(ngx_http_request_t *r,
       break;
 
     case sw_ha1:
+      // the length of HA1 is what tells the algorithm apart: 32 hex for MD5,
+      // 64 for SHA-256.  A line for the other algorithm is not this user's
+      // line for this request, and the search goes on to the next one.
       if (ch == '\0' || ch == ':' || ch == '#' || ch == CR || ch == LF) {
-        if (i - from != 32)
+        if (i - from != ngx_http_auth_digest_hexlen(fields->alg))
           nomatch = 1;
       }
       break;
@@ -630,11 +716,11 @@ ngx_http_auth_digest_verify_hash(ngx_http_request_t *r,
                                  ngx_http_auth_digest_cred_t *fields,
                                  u_char *hashed_pw) {
   u_char *p;
-  ngx_str_t http_method;
-  ngx_str_t HA1, HA2, ha2_key;
-  ngx_str_t digest, digest_key;
-  ngx_md5_t md5;
-  u_char hash[16];
+  size_t hlen;
+  ngx_str_t ha2_key, digest_key;
+  u_char ha1[NGX_HTTP_AUTH_DIGEST_HEX_MAX];
+  u_char ha2[NGX_HTTP_AUTH_DIGEST_HEX_MAX];
+  u_char dig[NGX_HTTP_AUTH_DIGEST_HEX_MAX];
 
   // The .net Http library sends the incorrect URI as part of the Authorization
   // response. Instead of the complete URI including the query parameters it
@@ -657,49 +743,36 @@ ngx_http_auth_digest_verify_hash(ngx_http_request_t *r,
     }
   }
   
-  //  the hashing scheme:
-  //    digest:
-  //    MD5(MD5(username:realm:password):nonce:nc:cnonce:qop:MD5(method:uri))
-  //                ^- HA1                                           ^- HA2
-  //    verify: fields->response ==
-  //    MD5($hashed_pw:nonce:nc:cnonce:qop:MD5(method:uri))
+  //  the hashing scheme, H being MD5 or SHA-256 (RFC 7616, qop=auth):
+  //    digest: H(H(username:realm:password):nonce:nc:cnonce:qop:H(method:uri))
+  //              ^- HA1                                         ^- HA2
+  //    verify: fields->response == H($hashed_pw:nonce:nc:cnonce:qop:HA2)
+
+  hlen = ngx_http_auth_digest_hexlen(fields->alg);
 
   // ha1 was precalculated and saved to the passwd file:
-  // md5(username:realm:password)
-  HA1.len = 33;
-  HA1.data = ngx_pcalloc(r->pool, HA1.len);
-  p = ngx_cpymem(HA1.data, hashed_pw, 32);
+  // H(username:realm:password)
+  ngx_memcpy(ha1, hashed_pw, hlen);
 
-  // calculate ha2: md5(method:uri)
-  http_method.len = r->method_name.len + 1;
-  http_method.data = ngx_pcalloc(r->pool, http_method.len);
-  if (http_method.data == NULL)
-    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-  p = ngx_cpymem(http_method.data, r->method_name.data, r->method_name.len);
-
-  ha2_key.len = http_method.len + fields->uri.len + 1;
-  ha2_key.data = ngx_pcalloc(r->pool, ha2_key.len);
+  // calculate ha2: H(method:uri)
+  ha2_key.len = r->method_name.len + 1 + fields->uri.len;
+  ha2_key.data = ngx_pnalloc(r->pool, ha2_key.len);
   if (ha2_key.data == NULL)
     return NGX_HTTP_INTERNAL_SERVER_ERROR;
-  p = ngx_cpymem(ha2_key.data, http_method.data, http_method.len - 1);
+  p = ngx_cpymem(ha2_key.data, r->method_name.data, r->method_name.len);
   *p++ = ':';
-  p = ngx_cpymem(p, fields->uri.data, fields->uri.len);
+  ngx_memcpy(p, fields->uri.data, fields->uri.len);
 
-  HA2.len = 33;
-  HA2.data = ngx_pcalloc(r->pool, HA2.len);
-  ngx_md5_init(&md5);
-  ngx_md5_update(&md5, ha2_key.data, ha2_key.len - 1);
-  ngx_md5_final(hash, &md5);
-  ngx_hex_dump(HA2.data, hash, 16);
+  ngx_http_auth_digest_hash_hex(fields->alg, ha2_key.data, ha2_key.len, ha2);
 
-  // calculate digest: md5(ha1:nonce:nc:cnonce:qop:ha2)
-  digest_key.len = HA1.len - 1 + fields->nonce.len + fields->nc.len +
-                   fields->cnonce.len + fields->qop.len + HA2.len - 1 + 5 + 1;
-  digest_key.data = ngx_pcalloc(r->pool, digest_key.len);
+  // calculate digest: H(ha1:nonce:nc:cnonce:qop:ha2)
+  digest_key.len = hlen + fields->nonce.len + fields->nc.len +
+                   fields->cnonce.len + fields->qop.len + hlen + 5;
+  digest_key.data = ngx_pnalloc(r->pool, digest_key.len);
   if (digest_key.data == NULL)
     return NGX_HTTP_INTERNAL_SERVER_ERROR;
 
-  p = ngx_cpymem(digest_key.data, HA1.data, HA1.len - 1);
+  p = ngx_cpymem(digest_key.data, ha1, hlen);
   *p++ = ':';
   p = ngx_cpymem(p, fields->nonce.data, fields->nonce.len);
   *p++ = ':';
@@ -709,22 +782,15 @@ ngx_http_auth_digest_verify_hash(ngx_http_request_t *r,
   *p++ = ':';
   p = ngx_cpymem(p, fields->qop.data, fields->qop.len);
   *p++ = ':';
-  p = ngx_cpymem(p, HA2.data, HA2.len - 1);
+  ngx_memcpy(p, ha2, hlen);
 
-  digest.len = 33;
-  digest.data = ngx_pcalloc(r->pool, 33);
-  if (digest.data == NULL)
-    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-  ngx_md5_init(&md5);
-  ngx_md5_update(&md5, digest_key.data, digest_key.len - 1);
-  ngx_md5_final(hash, &md5);
-  ngx_hex_dump(digest.data, hash, 16);
+  ngx_http_auth_digest_hash_hex(fields->alg, digest_key.data, digest_key.len,
+                                dig);
 
   // compare the hash of the full digest string to the response field of the
-  // auth header
-  // and bail out if they don't match
-  if (fields->response.len != digest.len - 1 ||
-      ngx_memcmp(digest.data, fields->response.data, fields->response.len) != 0)
+  // auth header, and bail out if they don't match
+  if (fields->response.len != hlen ||
+      !ngx_http_auth_digest_equal(dig, fields->response.data, hlen))
     return NGX_DECLINED;
 
   ngx_http_auth_digest_nonce_t nonce;
@@ -781,21 +847,17 @@ ngx_http_auth_digest_verify_hash(ngx_http_request_t *r,
 
     ngx_shmtx_unlock(&shpool->mutex);
 
-    // recalculate the digest with a modified HA2 value (for rspauth) and emit
-    // the
-    // Authentication-Info header
-    ngx_memset(ha2_key.data, 0, ha2_key.len);
-    p = ngx_snprintf(ha2_key.data, 1 + fields->uri.len, ":%s",
-                     fields->uri.data);
+    // recalculate the digest with a modified HA2 value (for rspauth): the
+    // method is left out, H(:uri).  ha2_key is at least that long, so it is
+    // reused, with the algorithm the client chose.
+    p = ha2_key.data;
+    *p++ = ':';
+    ngx_memcpy(p, fields->uri.data, fields->uri.len);
+    ngx_http_auth_digest_hash_hex(fields->alg, ha2_key.data,
+                                  1 + fields->uri.len, ha2);
 
-    ngx_memset(HA2.data, 0, HA2.len);
-    ngx_md5_init(&md5);
-    ngx_md5_update(&md5, ha2_key.data, 1 + fields->uri.len);
-    ngx_md5_final(hash, &md5);
-    ngx_hex_dump(HA2.data, hash, 16);
-
-    ngx_memset(digest_key.data, 0, digest_key.len);
-    p = ngx_cpymem(digest_key.data, HA1.data, HA1.len - 1);
+    // same length as before: ha1 and ha2 are hlen either way
+    p = ngx_cpymem(digest_key.data, ha1, hlen);
     *p++ = ':';
     p = ngx_cpymem(p, fields->nonce.data, fields->nonce.len);
     *p++ = ':';
@@ -805,31 +867,36 @@ ngx_http_auth_digest_verify_hash(ngx_http_request_t *r,
     *p++ = ':';
     p = ngx_cpymem(p, fields->qop.data, fields->qop.len);
     *p++ = ':';
-    p = ngx_cpymem(p, HA2.data, HA2.len - 1);
+    ngx_memcpy(p, ha2, hlen);
 
-    ngx_md5_init(&md5);
-    ngx_md5_update(&md5, digest_key.data, digest_key.len - 1);
-    ngx_md5_final(hash, &md5);
-    ngx_hex_dump(digest.data, hash, 16);
+    ngx_http_auth_digest_hash_hex(fields->alg, digest_key.data,
+                                  digest_key.len, dig);
 
+    // the value is assembled piece by piece into exactly the length counted
+    // here; no terminator, a header value carries none
     ngx_str_set(&hkey, "Authentication-Info");
-    // sizeof() includes the null terminator, and digest.len also counts its
-    // null terminator
-    hval.len = sizeof("qop=\"auth\", rspauth=\"\", cnonce=\"\", nc=") +
-               fields->cnonce.len + fields->nc.len + digest.len - 2;
-    hval.data = ngx_pcalloc(r->pool, hval.len + 1);
+    hval.len = sizeof("qop=\"auth\", rspauth=\"\", cnonce=\"\", nc=") - 1 +
+               hlen + fields->cnonce.len + fields->nc.len;
+    hval.data = ngx_pnalloc(r->pool, hval.len);
     if (hval.data == NULL)
       return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    p = ngx_snprintf(hval.data, hval.len,
-                     "qop=\"auth\", rspauth=\"%*s\", cnonce=\"%*s\", nc=%*s",
-                     digest.len - 1, digest.data, fields->cnonce.len,
-                     fields->cnonce.data, fields->nc.len, fields->nc.data);
+    p = ngx_cpymem(hval.data, "qop=\"auth\", rspauth=\"",
+                   sizeof("qop=\"auth\", rspauth=\"") - 1);
+    p = ngx_cpymem(p, dig, hlen);
+    p = ngx_cpymem(p, "\", cnonce=\"", sizeof("\", cnonce=\"") - 1);
+    p = ngx_cpymem(p, fields->cnonce.data, fields->cnonce.len);
+    p = ngx_cpymem(p, "\", nc=", sizeof("\", nc=") - 1);
+    ngx_memcpy(p, fields->nc.data, fields->nc.len);
+
     info_header = ngx_list_push(&r->headers_out.headers);
     if (info_header == NULL)
       return NGX_HTTP_INTERNAL_SERVER_ERROR;
     info_header->key = hkey;
     info_header->value = hval;
     info_header->hash = 1;
+#if (nginx_version >= 1023000)
+    info_header->next = NULL;
+#endif
     return NGX_OK;
   } else {
   invalid:
@@ -842,61 +909,165 @@ ngx_http_auth_digest_verify_hash(ngx_http_request_t *r,
 static ngx_int_t ngx_http_auth_digest_send_challenge(ngx_http_request_t *r,
                                                      ngx_str_t *realm,
                                                      ngx_uint_t is_stale) {
-  ngx_str_t challenge;
+  ngx_str_t challenge, *name;
   u_char *p;
+  ngx_uint_t i;
+  ngx_table_elt_t *h, *prev;
+  ngx_http_auth_digest_nonce_t nonce;
+  ngx_http_auth_digest_loc_conf_t *alcf;
   size_t realm_len = strnlen((const char *)realm->data, realm->len);
 
-  r->headers_out.www_authenticate = ngx_list_push(&r->headers_out.headers);
-  if (r->headers_out.www_authenticate == NULL) {
-    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-  }
+  alcf = ngx_http_get_module_loc_conf(r, ngx_http_auth_digest_module);
 
-  r->headers_out.www_authenticate->hash = 1;
-  ngx_str_set(&r->headers_out.www_authenticate->key, "WWW-Authenticate");
-
-  challenge.len =
-      sizeof("Digest algorithm=\"MD5\", qop=\"auth\", realm=\"\", nonce=\"\"") -
-      1 + realm_len + 16;
-  if (is_stale) {
-    challenge.len += sizeof(", stale=\"true\"") - 1;
-  }
-  challenge.data = ngx_pnalloc(r->pool, challenge.len);
-  if (challenge.data == NULL) {
-    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-  }
-
-  ngx_http_auth_digest_nonce_t nonce;
+  /*
+   * The nonce first, the headers after it: a nonce that cannot be had (the
+   * shared memory is full) answers 503, and a WWW-Authenticate pushed before
+   * that would have gone out with the 503 and without a value.
+   */
   nonce = ngx_http_auth_digest_next_nonce(r);
   if (nonce.t == 0 && nonce.rnd == 0) {
     // oom error when allocating nonce session in rbtree
     return NGX_HTTP_SERVICE_UNAVAILABLE;
   }
 
-  p = ngx_cpymem(
-      challenge.data, "Digest algorithm=\"MD5\", qop=\"auth\", realm=\"",
-      sizeof("Digest algorithm=\"MD5\", qop=\"auth\", realm=\"") - 1);
-  p = ngx_cpymem(p, realm->data, realm_len);
-  p = ngx_cpymem(p, "\", nonce=\"", sizeof("\", nonce=\"") - 1);
-  p = ngx_sprintf(p, "%08xl%08xl", nonce.rnd, nonce.t);
-
   /*
-   * sizeof() - 1, not sizeof(): the terminator is not part of a header
-   * value, and challenge.len above does not account for it, so copying it
-   * wrote one byte past the allocation.  Every unauthenticated request to
-   * a protected location did that, which makes it reachable by anyone --
-   * and it was invisible to the sanitizers, because the allocation comes
-   * from the request pool and the allocator sees that block as one piece.
-   * The sanitizer workflow builds with -DNGX_DEBUG_PALLOC=1 now, which is
-   * what brought it out.
+   * One challenge per offered algorithm, in order of preference, all with
+   * the same nonce -- the way RFC 7616 3.9.1 shows it.  The client answers
+   * the first one it supports.
    */
-  if (is_stale) {
-    p = ngx_cpymem(p, "\", stale=\"true\"", sizeof("\", stale=\"true\"") - 1);
-  } else {
-    *p++ = '"';
+  prev = NULL;
+
+  for (i = 0; i < alcf->nalgorithms; i++) {
+    name = &ngx_http_auth_digest_alg_names[alcf->algorithms[i]];
+
+    challenge.len = sizeof("Digest algorithm=\"\", qop=\"auth\", realm=\"\", "
+                           "nonce=\"\"") -
+                    1 + name->len + realm_len + 16;
+    if (is_stale) {
+      challenge.len += sizeof(", stale=\"true\"") - 1;
+    }
+    challenge.data = ngx_pnalloc(r->pool, challenge.len);
+    if (challenge.data == NULL) {
+      return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    p = ngx_cpymem(challenge.data, "Digest algorithm=\"",
+                   sizeof("Digest algorithm=\"") - 1);
+    p = ngx_cpymem(p, name->data, name->len);
+    p = ngx_cpymem(p, "\", qop=\"auth\", realm=\"",
+                   sizeof("\", qop=\"auth\", realm=\"") - 1);
+    p = ngx_cpymem(p, realm->data, realm_len);
+    p = ngx_cpymem(p, "\", nonce=\"", sizeof("\", nonce=\"") - 1);
+    p = ngx_sprintf(p, "%08xl%08xl", nonce.rnd, nonce.t);
+
+    /*
+     * sizeof() - 1, not sizeof(): the terminator is not part of a header
+     * value, and challenge.len above does not account for it.  Copying it
+     * once wrote one byte past the allocation on every unauthenticated
+     * request, invisible to the sanitizers until they ran with
+     * -DNGX_DEBUG_PALLOC=1.  Every piece above is counted the same way.
+     */
+    if (is_stale) {
+      p = ngx_cpymem(p, "\", stale=\"true\"", sizeof("\", stale=\"true\"") - 1);
+    } else {
+      *p++ = '"';
+    }
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+      return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    h->hash = 1;
+    ngx_str_set(&h->key, "WWW-Authenticate");
+    h->value = challenge;
+
+#if (nginx_version >= 1023000)
+    h->next = NULL;
+    if (prev) {
+      prev->next = h;
+    }
+#endif
+
+    if (prev == NULL) {
+      r->headers_out.www_authenticate = h;
+    }
+
+    prev = h;
   }
-  r->headers_out.www_authenticate->value = challenge;
 
   return NGX_HTTP_UNAUTHORIZED;
+}
+
+/*
+ * auth_digest_algorithm SHA-256 MD5;
+ *
+ * The algorithms offered, the first one preferred.  Each name once, and only
+ * names this module can compute.
+ */
+static char *ngx_http_auth_digest_set_algorithm(ngx_conf_t *cf,
+                                                ngx_command_t *cmd,
+                                                void *conf) {
+  ngx_http_auth_digest_loc_conf_t *alcf = conf;
+  ngx_str_t *value;
+  ngx_uint_t i, j, alg;
+
+  if (alcf->nalgorithms) {
+    return "is duplicate";
+  }
+
+  value = cf->args->elts;
+
+  for (i = 1; i < cf->args->nelts; i++) {
+
+    if (ngx_http_auth_digest_alg_parse(&value[i], &alg) != NGX_OK) {
+      ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                         "invalid algorithm \"%V\", it must be "
+                         "\"MD5\" or \"SHA-256\"",
+                         &value[i]);
+      return NGX_CONF_ERROR;
+    }
+
+    for (j = 0; j < alcf->nalgorithms; j++) {
+      if (alcf->algorithms[j] == alg) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "algorithm \"%V\" is listed twice", &value[i]);
+        return NGX_CONF_ERROR;
+      }
+    }
+
+    alcf->algorithms[alcf->nalgorithms++] = alg;
+  }
+
+  return NGX_CONF_OK;
+}
+
+/*
+ * Which algorithm the client answered with.  RFC 7616: no "algorithm" means
+ * MD5.  The answer counts only if this location offers that algorithm, so a
+ * location limited to SHA-256 cannot be passed with an MD5 response.
+ */
+static ngx_int_t ngx_http_auth_digest_resolve_alg(
+    ngx_http_auth_digest_loc_conf_t *alcf,
+    ngx_http_auth_digest_cred_t *fields) {
+  ngx_uint_t i, alg;
+
+  if (fields->algorithm.len == 0) {
+    alg = NGX_HTTP_AUTH_DIGEST_ALG_MD5;
+
+  } else if (ngx_http_auth_digest_alg_parse(&fields->algorithm, &alg) !=
+             NGX_OK) {
+    return NGX_DECLINED;
+  }
+
+  for (i = 0; i < alcf->nalgorithms; i++) {
+    if (alcf->algorithms[i] == alg) {
+      fields->alg = alg;
+      return NGX_OK;
+    }
+  }
+
+  return NGX_DECLINED;
 }
 
 static void ngx_http_auth_digest_close(ngx_file_t *file) {

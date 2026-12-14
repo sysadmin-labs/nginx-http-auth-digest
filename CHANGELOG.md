@@ -2,7 +2,42 @@
 
 ## Unreleased
 
+### Added
+
+- **SHA-256 (RFC 7616).**  `auth_digest_algorithm SHA-256 MD5;` offers the
+  algorithms in order of preference, one `WWW-Authenticate` challenge each,
+  sharing one nonce as RFC 7616 3.9.1 shows it.  Without the directive the
+  module offers MD5 alone, as before, so existing configurations and user
+  files keep working unchanged.
+- The `algorithm` parameter of the client's answer is read now.  An answer
+  without it is MD5, as RFC 7616 has it; an answer for an algorithm the
+  location does not offer is refused, so a location that lists only SHA-256
+  cannot be passed with a correct MD5 answer.
+- The user file keeps the `htdigest` format.  The length of `HA1` tells the
+  algorithm: 32 hex characters are MD5, 64 are SHA-256, and a user who
+  should log in with both has one line for each.
+- SHA-256 is computed by the module itself (FIPS 180-4), so the module
+  needs no OpenSSL; checked against `hashlib` over every length up to 199
+  bytes and the block boundaries, fed whole and in pieces down to single
+  bytes.
+- `rspauth` in `Authentication-Info` is computed with the algorithm the
+  client used.
+
+### Changed
+
+- The client's response is compared in constant time, so the time an
+  answer takes says nothing about how many leading characters of a guessed
+  response were right.
+
 ### Fixed
+
+- A challenge that could not get a nonce (the shared memory full) answered
+  503 with a `WWW-Authenticate` header that had been pushed but never given
+  a value.  The nonce is taken first now and the headers only after it.
+
+- README: `auth_digest_maxtries` defaults to 5, not 3, and the
+  `htdigest.py` helper it referred to does not exist in this repository;
+  the user file is made with `htdigest(1)`, `md5sum` or `sha256sum`.
 
 - A valgrind finding is now reported instead of ending the run in
   silence.  `stop` runs `kill` and `wait`, and under `set -e` the shell
